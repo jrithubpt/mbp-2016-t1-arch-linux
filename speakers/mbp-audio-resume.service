@@ -1,0 +1,14 @@
+# MacBookPro13,3: reload the speaker driver after a wake
+# A unit wanted by and ordered after a sleep target starts once the system has resumed and
+# systemd-sleep has thawed the user session (see /usr/local/sbin/mbp-audio-reinit).
+[Unit]
+Description=MacBookPro13,3 speakers: reload driver after wake
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mbp-audio-reinit wake
+TimeoutStartSec=90
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

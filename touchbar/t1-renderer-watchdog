@@ -1,0 +1,37 @@
+#!/bin/bash
+# Touch Bar renderer watchdog (user level; run by t1-renderer-watchdog.timer every minute).
+# If the custom renderer (fnstrip, via ~/.config/t1bridge/renderer) has died, the T1Bridge
+# launcher falls back to its plain built-in bar and never retries; this restarts the
+# launcher so fnstrip comes back. At most MAX restarts per WINDOW seconds, so a renderer
+# that keeps crashing is left on the built-in bar (logged) instead of looping.
+# Logs: journalctl --user -u t1-renderer-watchdog
+set -u
+MAX=3 WINDOW=1800 GRACE=30
+UNIT=t1-touchbar.service
+LINK=$HOME/.config/t1bridge/renderer
+STATE=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/t1-renderer-watchdog
+
+[ -e "$LINK" ] || exit 0                                   # no custom renderer chosen
+systemctl --user --quiet is-active graphical-session.target || exit 0
+systemctl --user --quiet is-active "$UNIT" || exit 0      # stopped on purpose / starting
+main=$(systemctl --user show -p MainPID --value "$UNIT")
+[ "${main:-0}" -gt 0 ] || exit 0
+# Give a (re)started launcher time to start its renderer.
+since=$(systemctl --user show -p ActiveEnterTimestampMonotonic --value "$UNIT")
+now_mono=$(awk '{printf "%d", $1 * 1000000}' /proc/uptime)
+[ $(( (now_mono - ${since:-0}) / 1000000 )) -ge $GRACE ] || exit 0
+
+pgrep -P "$main" -f "^$LINK( |$)" >/dev/null && exit 0     # renderer alive: all good
+
+now=$(date +%s)
+recent=$(awk -v n="$now" -v w=$WINDOW '$1 > n - w' "$STATE" 2>/dev/null | wc -l)
+if [ "$recent" -ge $MAX ]; then
+  [ -e "$STATE.gave-up" ] || {
+    echo "renderer died $MAX times in $((WINDOW / 60)) min; leaving the built-in bar (run: systemctl --user restart $UNIT)"
+    touch "$STATE.gave-up"; }
+  exit 0
+fi
+rm -f "$STATE.gave-up"
+echo "$now" >> "$STATE"
+echo "Touch Bar renderer is not running (launcher pid $main): restarting $UNIT"
+systemctl --user restart "$UNIT"

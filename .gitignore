@@ -1,0 +1,14 @@
+# Downloaded third-party code and packages: fetch them from upstream (see README)
+install/macbook-bcm43602-wifi-fix/
+touchbar/t1bridge/
+*.pkg.tar.zst
+*.tar.gz
+# Never commit local state, logs, backups or secrets
+*.csv
+*.bak
+*.log
+*.tar
+.env
+*.key
+*.pem
+__pycache__/

@@ -1,0 +1,35 @@
+#!/bin/sh
+# MacBookPro13,3: bring the speakers back after a wake
+# The davidjo cs8409 speaker driver does not set the CS8409 and its speaker amps up again after a
+# resume, so the speakers stay silent. Unbind/bind alone fails (the driver's second probe hits
+# WARN in hda/common/bind.c, -22); unloading and reloading the module in between works.
+#
+# This MUST NOT run from /usr/lib/systemd/system-sleep: hooks there run while user.slice is still
+# frozen, and unbinding the codec waits (uninterruptibly) for PipeWire to close the PCM, which a
+# frozen PipeWire never does. In testing that deadlocked a resume (black screen, Touch Bar lit).
+# It runs from mbp-audio-resume.service, ordered after the sleep targets, i.e. after the thaw.
+DEV=0000:00:1f.3
+DRV=/sys/bus/pci/drivers/snd_hda_intel
+MOD=snd_hda_codec_cs8409
+log() { logger -t mbp-audio "$*"; }
+[ -e "/sys/bus/pci/devices/$DEV" ] || exit 0
+# belt and braces: never unbind while the user session is still frozen
+i=0
+while [ "$(systemctl show user.slice -P FreezerState 2>/dev/null)" != running ]; do
+	i=$((i + 1))
+	if [ $i -gt 30 ]; then log "user.slice still frozen after 30 s; not touching audio"; exit 0; fi
+	sleep 1
+done
+sleep 2
+[ -e "$DRV/$DEV" ] && echo "$DEV" > "$DRV/unbind"
+sleep 1
+if modprobe -r "$MOD"; then
+	modprobe "$MOD" || log "modprobe $MOD failed"
+else
+	log "could not unload $MOD; binding anyway"
+fi
+echo "$DEV" > "$DRV/bind" || log "bind failed"
+sleep 2
+drv=$(readlink /sys/bus/hdaudio/devices/hdaudioC0D0/driver 2>/dev/null)
+log "speakers re-initialised after ${1:-wake} (codec driver: ${drv##*/})"
+exit 0

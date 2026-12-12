@@ -1,0 +1,43 @@
+#!/bin/bash
+# Build + install the MacBook speaker driver (davidjo/snd_hda_macbookpro @1931615, ported to the
+# linked-list jack table of kernels >= 6.18.66/7.3) for one kernel.
+# Usage (root): mbp-speaker-build [kernel-release]      default: running kernel
+# Source: mainline sound/hda of the same version from cdn.kernel.org (sha256-checked).
+# Never touches the running audio driver; the new module is used from the next boot.
+set -euo pipefail
+K=${1:-$(uname -r)}
+L=${MBP_LIB:-/usr/local/lib/mbp-speakers}
+PIN=$L/snd_hda_macbookpro-1931615.tar.gz
+PINSHA=03126ea898cb422fc39af1fc96412121ce4bc884b9902fd24d57af3c588d4214
+V=$(echo "$K" | cut -d- -f1); V=${V%.0}          # 7.3.6-arch1-2 -> 7.3.6 ; 7.4.0 -> 7.4
+MAJ=${V%%.*}
+CDN=https://cdn.kernel.org/pub/linux/kernel/v$MAJ.x
+[ -d "/lib/modules/$K/build" ] || { echo "mbp-speaker-build: no headers for $K"; exit 1; }
+echo "$PINSHA  $PIN" | sha256sum -c --quiet || { echo "mbp-speaker-build: driver tarball checksum mismatch"; exit 1; }
+
+W=$(mktemp -d -p /var/tmp mbp-speaker.XXXXXX); trap 'rm -rf "$W"' EXIT
+echo "mbp-speaker-build: downloading linux-$V source for $K"
+curl -fsSL --retry 3 -o "$W/linux.tar.xz" "$CDN/linux-$V.tar.xz"
+SUM=$(curl -fsSL --retry 3 "$CDN/sha256sums.asc" | awk -v f="linux-$V.tar.xz" '$2==f{print $1}')
+[ -n "$SUM" ] && echo "$SUM  $W/linux.tar.xz" | sha256sum -c --quiet || { echo "mbp-speaker-build: kernel source checksum failed"; exit 1; }
+
+mkdir "$W/src"; tar -xzf "$PIN" -C "$W/src" --strip-components=1
+cd "$W/src"; mkdir build
+tar --strip-components=2 -xJf "$W/linux.tar.xz" --directory=build/ "linux-$V/sound/hda"
+H=build/hda
+for m in "" common/ codecs/ codecs/cirrus/; do mv "$H/${m}Makefile" "$H/${m}Makefile.orig"; done
+cp makefiles/Makefile "$H"; cp makefiles/Makefile_common "$H/common/Makefile"
+cp makefiles/Makefile_codecs "$H/codecs/Makefile"; cp makefiles/Makefile_cirrus "$H/codecs/cirrus/Makefile"
+for f in cirrus_apple.h patch_cirrus_boot84.h patch_cirrus_new84.h patch_cirrus_real84.h \
+         patch_cirrus_hda_generic_copy.h patch_cirrus_real84_i2c.h; do cp "patch_cirrus/$f" "$H/codecs/cirrus/"; done
+( cd "$H" && patch -s -b -p1 < ../../patch_cs8409.c.diff && patch -s -b -p1 < ../../patch_cs8409.h.diff )
+python3 -I "$L/port_jacktbl.py" "$H/codecs/cirrus/cirrus_apple.h" >/dev/null
+X=; grep -q jacktbl_last "/lib/modules/$K/build/include/sound/hda_codec.h" && X=-DHDA_JACKTBL_LIST
+make KERNELRELEASE="$K" KBUILD_EXTRA_CFLAGS="\"-DAPPLE_PINSENSE_FIXUP -DAPPLE_CODECS -DCONFIG_SND_HDA_RECONFIG=1 -Wno-unused-variable -Wno-unused-function $X\"" >"$W/build.log" 2>&1 \
+  || { tail -20 "$W/build.log"; echo "mbp-speaker-build: BUILD FAILED for $K"; exit 1; }
+KO=$H/codecs/cirrus/snd-hda-codec-cs8409.ko
+[ "$(modinfo -F vermagic "$KO" | cut -d' ' -f1)" = "$K" ] || { echo "mbp-speaker-build: vermagic mismatch"; exit 1; }
+[ -n "${MBP_BUILD_ONLY:-}" ] && { echo "mbp-speaker-build: build OK for $K (not installed)"; exit 0; }
+install -D -m 644 "$KO" "/lib/modules/$K/updates/codecs/cirrus/snd-hda-codec-cs8409.ko"
+depmod -a "$K"
+echo "mbp-speaker-build: installed for $K -> $(modinfo -k "$K" -n snd_hda_codec_cs8409)"

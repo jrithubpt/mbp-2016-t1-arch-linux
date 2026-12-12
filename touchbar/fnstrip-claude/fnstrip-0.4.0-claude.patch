@@ -1,0 +1,737 @@
+diff -ruN a/src/claude.rs b/src/claude.rs
+--- a/src/claude.rs
++++ b/src/claude.rs
+@@ -0,0 +1,448 @@
++//! The Claude button of the extras row: the model Claude Code last used, and the plan's two
++//! usage limits (the 5-hour session above, the week below), each a bar filled to its use
++//! with the percentage and the time it resets.
++//!
++//! Claude Code passes these to its status line command, `claude-touchbar-status`, which
++//! writes them to `$XDG_RUNTIME_DIR/claude-touchbar`, one `key=value` per line:
++//! `model`, `session_percent`, `session_reset` (Unix time), `session_reset_text` (as shown,
++//! in local time), the same three for `week`, and `updated` (Unix time). The file only
++//! changes while a Claude Code session runs: older than [`STALE_AFTER`], the text turns
++//! grey, and a limit whose reset time has passed shows 0% (a new window has begun).
++
++use std::fs;
++use std::os::unix::fs::MetadataExt;
++use std::path::PathBuf;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use crate::stock_slice::LIVE_ICON_WIDTH;
++use crate::text::{Font, TEXT};
++use crate::theme::FaceTint;
++
++/// In `$XDG_RUNTIME_DIR`.
++const FILE: &str = "claude-touchbar";
++/// Seconds without an update after which the numbers are only the last known ones.
++const STALE_AFTER: u64 = 15 * 60;
++/// Space inside a bar before and after its text, and right of the bars.
++const MARGIN: usize = 5;
++/// Space each side of the model name, and the narrowest its column gets.
++const NAME_PAD: usize = 3;
++const MIN_NAME_WIDTH: usize = 48;
++/// Space above the top bar and below the bottom one, and between them.
++const BAR_INSET: usize = 5;
++const BAR_GAP: usize = 2;
++const BAR_RADIUS: usize = 4;
++/// From this percentage a bar is amber, and red when full.
++const HIGH: u32 = 75;
++const FULL: u32 = 95;
++
++const fn bgrx(red: u8, green: u8, blue: u8) -> [u8; 4] {
++    [blue, green, red, 0]
++}
++
++const PLATE: [u8; 4] = bgrx(34, 31, 29);
++const TRACK: [u8; 4] = bgrx(58, 46, 40);
++const FILL: [u8; 4] = bgrx(160, 86, 60);
++const FILL_HIGH: [u8; 4] = bgrx(196, 136, 36);
++const FILL_FULL: [u8; 4] = bgrx(204, 58, 48);
++const WHITE: [u8; 4] = bgrx(242, 242, 242);
++const SOFT: [u8; 4] = bgrx(178, 178, 178);
++const GREY: [u8; 4] = bgrx(128, 128, 128);
++const HALO: [u8; 4] = [0, 0, 0, 0];
++
++/// Where `claude-touchbar-status` writes the usage.
++#[must_use]
++pub fn data_path() -> PathBuf {
++    std::env::var_os("XDG_RUNTIME_DIR")
++        .map(PathBuf::from)
++        .or_else(|| {
++            let uid = fs::metadata("/proc/self").ok()?.uid();
++            Some(PathBuf::from(format!("/run/user/{uid}")))
++        })
++        .unwrap_or_default()
++        .join(FILE)
++}
++
++fn now() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_or(0, |since| since.as_secs())
++}
++
++/// One usage limit as last reported.
++#[derive(Clone, Debug, Default, Eq, PartialEq)]
++struct Limit {
++    percent: Option<u32>,
++    reset: Option<u64>,
++    reset_text: String,
++}
++
++impl Limit {
++    /// The percentage to show and the reset label, at `now`.
++    fn shown(&self, now: u64) -> (Option<u32>, &str) {
++        match (self.percent, self.reset) {
++            (Some(_), Some(reset)) if reset <= now => (Some(0), ""),
++            (percent, _) => (percent.map(|percent| percent.min(100)), &self.reset_text),
++        }
++    }
++}
++
++/// What the status line last wrote.
++#[derive(Clone, Debug, Default, Eq, PartialEq)]
++pub struct Usage {
++    model: String,
++    session: Limit,
++    week: Limit,
++    updated: u64,
++}
++
++impl Usage {
++    /// Reads the `key=value` lines; unknown keys and bad values are skipped.
++    #[must_use]
++    pub fn parse(text: &str) -> Self {
++        let mut usage = Self::default();
++        for line in text.lines() {
++            let Some((key, value)) = line.split_once('=') else {
++                continue;
++            };
++            let value = value.trim();
++            let (limit, field) = match key.trim().split_once('_') {
++                Some(("session", field)) => (Some(&mut usage.session), field),
++                Some(("week", field)) => (Some(&mut usage.week), field),
++                _ => (None, key.trim()),
++            };
++            match (limit, field) {
++                (Some(limit), "percent") => limit.percent = value.parse().ok(),
++                (Some(limit), "reset") => limit.reset = value.parse().ok(),
++                (Some(limit), "reset_text") => limit.reset_text = value.to_owned(),
++                (None, "model") => value.clone_into(&mut usage.model),
++                (None, "updated") => usage.updated = value.parse().unwrap_or(0),
++                _ => {}
++            }
++        }
++        usage
++    }
++}
++
++/// The Claude button's live face.
++pub struct ClaudeFace {
++    path: PathBuf,
++    modified: Option<SystemTime>,
++    usage: Option<Usage>,
++    /// The minute last drawn: with the clock, resets pass and the numbers go stale.
++    minute: u64,
++    tint: FaceTint,
++}
++
++impl Default for ClaudeFace {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl ClaudeFace {
++    #[must_use]
++    pub fn new() -> Self {
++        Self {
++            path: data_path(),
++            modified: None,
++            usage: None,
++            minute: 0,
++            tint: FaceTint::None,
++        }
++    }
++
++    /// A face showing `usage`, for pictures and tests.
++    #[must_use]
++    pub fn showing(usage: Usage) -> Self {
++        Self {
++            usage: Some(usage),
++            ..Self::new()
++        }
++    }
++
++    /// Rereads the file if it changed. True when the face needs drawing again.
++    pub fn refresh(&mut self) -> bool {
++        let modified = fs::metadata(&self.path)
++            .and_then(|metadata| metadata.modified())
++            .ok();
++        let mut changed = false;
++        if modified != self.modified {
++            self.modified = modified;
++            let usage = modified
++                .and_then(|_| fs::read_to_string(&self.path).ok())
++                .map(|text| Usage::parse(&text));
++            changed = usage != self.usage;
++            self.usage = usage;
++        }
++        let minute = now() / 60;
++        changed || std::mem::replace(&mut self.minute, minute) != minute
++    }
++
++    /// Colours it in the theme's tint from the next draw (amber and red keep theirs).
++    pub const fn set_tint(&mut self, tint: FaceTint) {
++        self.tint = tint;
++    }
++
++    /// Draws the face into plate rows (XRGB8888, `width` pixels each).
++    pub fn draw<'a>(&self, rows: impl Iterator<Item = &'a mut [u8]>, width: usize, height: usize) {
++        self.draw_at(rows, width, height, now());
++    }
++
++    fn draw_at<'a>(
++        &self,
++        rows: impl Iterator<Item = &'a mut [u8]>,
++        width: usize,
++        height: usize,
++        now: u64,
++    ) {
++        let mut rows: Vec<&mut [u8]> = rows.collect();
++        let tint = |colour| self.tint.apply(colour);
++        fill(&mut rows, (0, 0, width, height), 0, tint(PLATE));
++        let usage = self.usage.as_ref();
++        let stale = usage.is_none_or(|usage| now.saturating_sub(usage.updated) > STALE_AFTER);
++        let (bright, soft) = if stale {
++            (GREY, GREY)
++        } else {
++            (WHITE, SOFT)
++        };
++
++        // The model where the icon goes: its family over its version ("Opus" / "5.5").
++        let model = usage
++            .map(|usage| usage.model.as_str())
++            .filter(|model| !model.is_empty())
++            .unwrap_or("Claude");
++        let line = TEXT.height() as usize;
++        let lines: Vec<(&str, [u8; 4])> = model
++            .split_whitespace()
++            .take(2)
++            .zip([bright, soft])
++            .collect();
++        // As wide as the name needs ("Sonnet" more than "Opus"), leaving the bars room for
++        // "100%" and a time.
++        let widest = lines.iter().map(|(text, _)| TEXT.width(text) as usize).max().unwrap_or(0);
++        let icon = (widest + 2 * NAME_PAD)
++            .clamp(MIN_NAME_WIDTH, LIVE_ICON_WIDTH as usize + 8)
++            .min(width);
++        let mut top = height.saturating_sub(lines.len() * line) / 2;
++        for (text, colour) in lines {
++            let room = u32::try_from(icon.saturating_sub(NAME_PAD)).unwrap_or(0);
++            let text = TEXT.fit(text, room);
++            let text_width = TEXT.width(&text) as usize;
++            draw_text(&mut rows, TEXT, icon.saturating_sub(text_width) / 2, top, &text, colour);
++            top += line;
++        }
++
++        // The two limits, as bars right of it.
++        let (left, right) = (icon, width.saturating_sub(MARGIN));
++        let bar_height = height.saturating_sub(2 * BAR_INSET + BAR_GAP) / 2;
++        let limits = [
++            usage.map(|usage| &usage.session),
++            usage.map(|usage| &usage.week),
++        ];
++        for (index, limit) in limits.into_iter().enumerate() {
++            let top = BAR_INSET + index * (bar_height + BAR_GAP);
++            let (percent, reset) = limit.map_or((None, ""), |limit| limit.shown(now));
++            let bar = (left, top, right.saturating_sub(left), bar_height);
++            fill(&mut rows, bar, BAR_RADIUS, tint(TRACK));
++            if let Some(percent) = percent {
++                let filled = bar.2 * percent as usize / 100;
++                let colour = match percent {
++                    FULL.. => FILL_FULL,
++                    HIGH.. => FILL_HIGH,
++                    _ => tint(FILL),
++                };
++                fill(&mut rows, (left, top, filled, bar_height), BAR_RADIUS, colour);
++            }
++            let text_top = top + bar_height.saturating_sub(line) / 2;
++            let shown = percent.map_or_else(|| "--".to_owned(), |percent| format!("{percent}%"));
++            draw_text(&mut rows, TEXT, left + MARGIN, text_top, &shown, bright);
++            let reset_left = right.saturating_sub(MARGIN + TEXT.width(reset) as usize);
++            draw_text(&mut rows, TEXT, reset_left, text_top, reset, soft);
++        }
++    }
++}
++
++/// Fills the rectangle (`left`, `top`, `width`, `height`) of `rows`, its corners rounded by
++/// `radius` (a rectangle narrower than two radii is drawn square).
++fn fill(rows: &mut [&mut [u8]], (left, top, width, height): (usize, usize, usize, usize), radius: usize, colour: [u8; 4]) {
++    let radius = if width < 2 * radius || height < 2 * radius {
++        0
++    } else {
++        radius
++    };
++    for (y, row) in rows.iter_mut().enumerate().skip(top).take(height) {
++        let pixels = row.as_chunks_mut::<4>().0;
++        for (x, pixel) in pixels.iter_mut().enumerate().skip(left).take(width) {
++            let (dx, dy) = (x - left, y - top);
++            let corner = |along: usize, size: usize| {
++                if along < radius {
++                    Some(radius - along)
++                } else if along >= size - radius {
++                    Some(along + radius + 1 - size)
++                } else {
++                    None
++                }
++            };
++            if let (Some(cx), Some(cy)) = (corner(dx, width), corner(dy, height)) {
++                let (cx, cy) = (cx as f64 - 0.5, cy as f64 - 0.5);
++                if cx.hypot(cy) > radius as f64 {
++                    continue;
++                }
++            }
++            *pixel = colour;
++        }
++    }
++}
++
++/// Writes `text` with its pen starting at `x`, the line's top at `top`, over a dark halo
++/// so it reads on any fill; clipped to `rows`.
++fn draw_text(rows: &mut [&mut [u8]], font: Font, x: usize, top: usize, text: &str, colour: [u8; 4]) {
++    let glyphs: Vec<_> = text
++        .chars()
++        .filter_map(|wanted| font.glyphs.iter().find(|glyph| glyph.char == wanted))
++        .collect();
++    // The halo under the whole text first, so it never covers a neighbour's ink.
++    for (offsets, colour) in [(&HALO_OFFSETS[..], HALO), (&[(0, 0)][..], colour)] {
++        let mut pen = x as i64;
++        for glyph in &glyphs {
++            for &(ox, oy) in offsets {
++                let left = pen + i64::from(glyph.left) + ox;
++                let top = top as i64 + i64::from(glyph.top) + oy;
++                for gy in 0..glyph.height as usize {
++                    let Some(row) = usize::try_from(top + gy as i64).ok().and_then(|y| rows.get_mut(y)) else {
++                        continue;
++                    };
++                    let pixels = row.as_chunks_mut::<4>().0;
++                    for gx in 0..glyph.width as usize {
++                        let alpha = glyph.pixels[gy * glyph.width as usize + gx];
++                        if let Some(pixel) = usize::try_from(left + gx as i64)
++                            .ok()
++                            .and_then(|column| pixels.get_mut(column))
++                        {
++                            blend(pixel, colour, alpha);
++                        }
++                    }
++                }
++            }
++            pen += i64::from(glyph.advance);
++        }
++    }
++}
++
++const HALO_OFFSETS: [(i64, i64); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
++
++fn blend(pixel: &mut [u8; 4], colour: [u8; 4], alpha: u8) {
++    if alpha == 0 {
++        return;
++    }
++    let alpha = u16::from(alpha);
++    for (channel, source) in pixel.iter_mut().zip(colour).take(3) {
++        let mixed = (u16::from(source) * alpha + u16::from(*channel) * (255 - alpha) + 127) / 255;
++        *channel = u8::try_from(mixed).unwrap_or(u8::MAX);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SAMPLE: &str = "model=Opus 5.5\nsession_percent=24\nsession_reset=2000\n\
++        session_reset_text=19:40\nweek_percent=81\nweek_reset=9000\nweek_reset_text=Thu\n\
++        updated=1000\nnonsense\nother=1\n";
++
++    #[test]
++    fn parses_the_status_file() {
++        let usage = Usage::parse(SAMPLE);
++        assert_eq!(usage.model, "Opus 5.5");
++        assert_eq!(usage.session.shown(1500), (Some(24), "19:40"));
++        assert_eq!(usage.week.shown(1500), (Some(81), "Thu"));
++        assert_eq!(usage.updated, 1000);
++    }
++
++    #[test]
++    fn a_passed_reset_shows_a_fresh_window() {
++        let usage = Usage::parse(SAMPLE);
++        assert_eq!(usage.session.shown(2000), (Some(0), ""));
++        assert_eq!(usage.week.shown(2000), (Some(81), "Thu"));
++    }
++
++    #[test]
++    fn missing_values_show_dashes_and_nothing_panics() {
++        for text in ["", "model=\n", "session_percent=x\nweek_reset=-1\n"] {
++            let face = ClaudeFace::showing(Usage::parse(text));
++            let mut pixels = vec![0; 182 * 60 * 4];
++            face.draw_at(pixels.chunks_exact_mut(182 * 4), 182, 60, 5000);
++            let mut tiny = vec![0; 10 * 4 * 4];
++            face.draw_at(tiny.chunks_exact_mut(10 * 4), 10, 4, 5000);
++        }
++    }
++
++    /// `FNSTRIP_CLAUDE_PNG=<dir> cargo test claude::tests::pictures`: the extras row with
++    /// the Claude button in a few states, as PNGs, to look at.
++    #[test]
++    fn pictures() {
++        use crate::framebuffer::Xrgb8888Frame;
++        use crate::stock_slice::{ExtraIcon, Layer, StockBar, StockCapabilities, StockLevels};
++        let Some(dir) = std::env::var_os("FNSTRIP_CLAUDE_PNG") else {
++            return;
++        };
++        let icons = [
++            ExtraIcon::Camera,
++            ExtraIcon::Mic,
++            ExtraIcon::Cpu,
++            ExtraIcon::Memory,
++            ExtraIcon::Disk,
++            ExtraIcon::Network,
++            ExtraIcon::Temperature,
++            ExtraIcon::Fan,
++            ExtraIcon::Battery,
++            ExtraIcon::Claude,
++        ];
++        let (width, height) = (2170_u32, 60_u32);
++        let bar = StockBar::new(width, height, StockCapabilities::AUDIO)
++            .unwrap()
++            .with_extras(&icons);
++        let index = 9;
++        let states = [
++            ("now", SAMPLE.replace("week_percent=81", "week_percent=10"), 1500),
++            ("high", SAMPLE.to_owned(), 1500),
++            ("full", SAMPLE.replace("session_percent=24", "session_percent=97"), 1500),
++            ("stale", SAMPLE.to_owned(), 1000 + STALE_AFTER + 60),
++            ("sonnet", SAMPLE.replace("Opus 5.5", "Sonnet 5.5").replace("=24", "=100"), 1500),
++            ("haiku", SAMPLE.replace("Opus 5.5", "Haiku 5.5 (1M context)"), 1500),
++            ("none", String::new(), 1500),
++        ];
++        for (name, text, at) in states {
++            let mut pixels = vec![0; (width * height * 4) as usize];
++            let levels = StockLevels {
++                extras_live: 1 << index,
++                ..StockLevels::default()
++            };
++            let mut frame = Xrgb8888Frame::new(width, height, width * 4, &mut pixels).unwrap();
++            bar.render_pressed(&mut frame, Layer::Extras, levels, None).unwrap();
++            drop(frame);
++            let bounds = bar.extra_bounds(index).unwrap();
++            let (left, plate) = (bounds.x as usize, bounds.width as usize);
++            let rows = pixels
++                .chunks_exact_mut(width as usize * 4)
++                .skip(bounds.y as usize)
++                .take(bounds.height as usize)
++                .map(|row| &mut row[left * 4..(left + plate) * 4]);
++            ClaudeFace::showing(Usage::parse(&text)).draw_at(rows, plate, bounds.height as usize, at);
++            let mut frame = Xrgb8888Frame::new(width, height, width * 4, &mut pixels).unwrap();
++            bar.render_live_extras(&mut frame, levels, None).unwrap();
++            // The right end of the row, where the meters sit, at twice the size.
++            let crop = 1000_u32;
++            let mut rgb = Vec::new();
++            for y in 0..height as usize * 2 {
++                for x in 0..crop as usize * 2 {
++                    let at = ((y / 2) * width as usize + (width - crop) as usize + x / 2) * 4;
++                    rgb.extend_from_slice(&[pixels[at + 2], pixels[at + 1], pixels[at]]);
++                }
++            }
++            let path = std::path::Path::new(&dir).join(format!("claude-{name}.png"));
++            let mut out = std::fs::File::create(path).unwrap();
++            crate::png::write_rgb(&mut out, crop * 2, height * 2, &rgb).unwrap();
++        }
++    }
++}
+diff -ruN a/src/doctor.rs b/src/doctor.rs
+--- a/src/doctor.rs
++++ b/src/doctor.rs
+@@ -880,6 +880,16 @@
+                 Some(name) => good(format!("battery: {name}")),
+                 None => note("battery: none found in /sys/class/power_supply"),
+             },
++            ExtraIcon::Claude => {
++                if crate::claude::data_path().is_file() {
++                    good("claude: usage from Claude Code's status line")
++                } else {
++                    note(
++                        "claude: no usage yet (Claude Code's statusLine must run \
++                         claude-touchbar-status; it fills in once a session runs)",
++                    )
++                }
++            }
+             // Your own commands; the kernel's counters.
+             ExtraIcon::Vpn
+             | ExtraIcon::Cpu
+diff -ruN a/src/extras.rs b/src/extras.rs
+--- a/src/extras.rs
++++ b/src/extras.rs
+@@ -19,6 +19,7 @@
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
++use crate::claude::ClaudeFace;
+ use crate::config::ExtraConfig;
+ use crate::framebuffer::Rectangle;
+ use crate::live::{AudioFeed, AudioSource, CameraPreview};
+@@ -33,6 +34,8 @@
+ const FEED_RETRY: Duration = Duration::from_secs(1);
+ /// How often the meters sample (each sample is a 2 px column, so ~23 s fit a plate).
+ const METER_INTERVAL: Duration = Duration::from_millis(250);
++/// How often the Claude button looks for new usage while the row shows.
++const CLAUDE_INTERVAL: Duration = Duration::from_secs(1);
+ enum Request {
+     Visible(bool),
+     Run(usize),
+@@ -195,6 +198,9 @@
+     speakers: Option<Slot<(AudioFeed, Spectrum)>>,
+     meters: Vec<(u8, Meter)>,
+     meters_sampled: Option<Instant>,
++    /// The Claude button's face, and when it last looked at its file.
++    claude: Option<(u8, ClaudeFace)>,
++    claude_checked: Option<Instant>,
+     /// A meter took a sample since the last [`LiveFaces::take_fresh`].
+     fresh: bool,
+     /// Temperatures in °F (`temperature_unit = "f"`).
+@@ -241,6 +247,7 @@
+             |(feed, _)| feed.ended(),
+         );
+         self.sync_meters(buttons, on, plate.0);
++        self.sync_claude(visible, buttons);
+         let mut live = if visible {
+             self.meters
+                 .iter()
+@@ -253,6 +260,9 @@
+         {
+             live |= 1 << index;
+         }
++        if visible && let Some((index, _)) = &self.claude {
++            live |= 1 << index;
++        }
+         if let Some(Slot {
+             index,
+             feed: Some(_),
+@@ -269,7 +279,9 @@
+     /// then opens on graphs that already hold their history.
+     fn sync_meters(&mut self, buttons: &[ExtraConfig], on: u16, width: usize) {
+         let wanted = (0_u8..).zip(buttons).filter(|&(index, button)| {
+-            button.icon.is_meter() || (button.icon == ExtraIcon::Vpn && on & (1 << index) != 0)
++            // The Claude button is laid out as a meter but has its own face (`sync_claude`).
++            (button.icon.is_meter() && button.icon != ExtraIcon::Claude)
++                || (button.icon == ExtraIcon::Vpn && on & (1 << index) != 0)
+         });
+         if !wanted
+             .clone()
+@@ -306,6 +318,33 @@
+         self.fresh = true;
+     }
+ 
++    /// Keeps a face for the Claude button, rereading its usage file once a second while the
++    /// row shows (it costs nothing while hidden).
++    fn sync_claude(&mut self, visible: bool, buttons: &[ExtraConfig]) {
++        let wanted = (0_u8..)
++            .zip(buttons)
++            .find(|(_, button)| button.icon == ExtraIcon::Claude)
++            .map(|(index, _)| index);
++        if self.claude.as_ref().map(|(index, _)| *index) != wanted {
++            self.claude = wanted.map(|index| (index, ClaudeFace::new()));
++            self.claude_checked = None;
++        }
++        let Some((_, face)) = &mut self.claude else {
++            return;
++        };
++        if !visible
++            || self
++                .claude_checked
++                .is_some_and(|checked| checked.elapsed() < CLAUDE_INTERVAL)
++        {
++            return;
++        }
++        self.claude_checked = Some(Instant::now());
++        if face.refresh() {
++            self.fresh = true;
++        }
++    }
++
+     /// Starts or stops the speakers' spectrum for the play/pause button (`playing`: media
+     /// plays and the controls row shows). True while it has a feed to draw.
+     pub(crate) fn sync_speakers(&mut self, playing: bool, width: usize) -> bool {
+@@ -426,6 +465,9 @@
+             }
+             spectrum.settle();
+             draw_mic_spectrum(rows, spectrum, width, height, tint);
++        } else if let Some((_, face)) = self.claude.as_mut().filter(|(i, _)| *i == index) {
++            face.set_tint(tint);
++            face.draw(rows, width, height);
+         } else if let Some((_, meter)) = self.meters.iter_mut().find(|(i, _)| *i == index) {
+             meter.set_tint(tint);
+             meter.draw(rows, width, height);
+@@ -459,3 +501,34 @@
+         slot.started = Instant::now();
+     }
+ }
++
++#[cfg(test)]
++mod claude_tests {
++    use super::*;
++
++    fn button(icon: ExtraIcon) -> ExtraConfig {
++        ExtraConfig {
++            icon,
++            command: String::new(),
++            status: None,
++            interface: None,
++        }
++    }
++
++    /// The Claude button has no `Meter`: it must not make the meter list look out of date,
++    /// which rebuilt it and sampled every meter on every frame (a busy CPU).
++    #[test]
++    fn a_claude_button_keeps_the_meters_on_their_interval() {
++        let buttons = [button(ExtraIcon::Cpu), button(ExtraIcon::Claude)];
++        let mut faces = LiveFaces::default();
++        let live = faces.sync(true, &buttons, 0, (182, 60));
++        assert_eq!(live, 0b11, "the cpu meter and the claude face are live");
++        let sampled = faces.meters_sampled;
++        assert!(sampled.is_some());
++        faces.sync(true, &buttons, 0, (182, 60));
++        assert_eq!(faces.meters_sampled, sampled, "sampled again within the interval");
++        assert_eq!(faces.meters.len(), 1);
++        assert!(faces.claude.is_some());
++        assert_eq!(faces.sync(false, &buttons, 0, (182, 60)), 0);
++    }
++}
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,6 +19,8 @@
+ #[cfg(not(target_arch = "wasm32"))]
+ mod browser;
+ #[cfg(not(target_arch = "wasm32"))]
++pub mod claude;
++#[cfg(not(target_arch = "wasm32"))]
+ pub mod builtin_renderer;
+ pub mod clock;
+ pub mod config;
+diff -ruN a/src/meters.rs b/src/meters.rs
+--- a/src/meters.rs
++++ b/src/meters.rs
+@@ -192,7 +192,7 @@
+             ExtraIcon::Battery => (Kind::Battery, None, false),
+             ExtraIcon::Temperature => (Kind::Temperature, None, false),
+             ExtraIcon::Fan => (Kind::Fan, None, false),
+-            ExtraIcon::Camera | ExtraIcon::Mic => return None,
++            ExtraIcon::Camera | ExtraIcon::Mic | ExtraIcon::Claude => return None,
+         };
+         let capacity = width.div_ceil(COLUMN_WIDTH);
+         Some(Self {
+diff -ruN a/src/stock_art.rs b/src/stock_art.rs
+--- a/src/stock_art.rs
++++ b/src/stock_art.rs
+@@ -38,6 +38,7 @@
+     },
+     Thermometer,
+     Fan,
++    Spark,
+ }
+ 
+ /// What a cached mask is of (with its pixel size). Every frame draws the same few plates
+@@ -97,6 +98,7 @@
+ const GLOBE_SIZE: (f64, f64) = (28.0, 28.0);
+ const GLOBE_SHIELD_SIZE: (f64, f64) = (40.0, 34.0);
+ const CHIP_SIZE: (f64, f64) = (30.0, 30.0);
++const SPARK_SIZE: (f64, f64) = (30.0, 30.0);
+ const MEMORY_SIZE: (f64, f64) = (40.0, 22.0);
+ const DISK_SIZE: (f64, f64) = (26.0, 30.0);
+ const ARROWS_SIZE: (f64, f64) = (28.0, 28.0);
+@@ -277,6 +279,7 @@
+             return draw_shape(frame, bounds, symbol, BATTERY_SIZE, color, shape);
+         }
+         Symbol::Fan => return draw_shape(frame, bounds, symbol, FAN_SIZE, color, fan),
++        Symbol::Spark => return draw_shape(frame, bounds, symbol, SPARK_SIZE, color, spark),
+         Symbol::Thermometer => {
+             return draw_shape(frame, bounds, symbol, THERMOMETER_SIZE, color, thermometer);
+         }
+@@ -440,6 +443,22 @@
+     frame || die || pins
+ }
+ 
++/// Spark (30x30): eight tapered rays round a small centre, long and short in turn.
++fn spark(x: f64, y: f64) -> bool {
++    let (dx, dy) = (x - 15.0, y - 15.0);
++    if dx.hypot(dy) <= 3.2 {
++        return true;
++    }
++    (0..8).any(|ray| {
++        let angle = f64::from(ray) * std::f64::consts::FRAC_PI_4 - std::f64::consts::FRAC_PI_2;
++        let (sin, cos) = angle.sin_cos();
++        let along = dx * cos + dy * sin;
++        let across = (dy * cos - dx * sin).abs();
++        let length = if ray % 2 == 0 { 15.0 } else { 11.0 };
++        (0.0..=length).contains(&along) && across <= 2.4 * (1.0 - 0.75 * along / length)
++    })
++}
++
+ /// Memory module (40x22): a board with four chips cut out and contacts below.
+ fn memory(x: f64, y: f64) -> bool {
+     if in_rounded_rect(x, y, (0.0, 0.0, 40.0, 15.0), 2.0) {
+diff -ruN a/src/stock_slice.rs b/src/stock_slice.rs
+--- a/src/stock_slice.rs
++++ b/src/stock_slice.rs
+@@ -78,11 +78,13 @@
+     Temperature,
+     /// Fan speeds (the first two fans).
+     Fan,
++    /// Claude Code's model and usage limits (see `claude`).
++    Claude,
+ }
+ 
+ impl ExtraIcon {
+-    pub const NAMES: [&str; 10] = [
+-        "camera", "mic", "vpn", "cpu", "mem", "disk", "net", "battery", "temp", "fan",
++    pub const NAMES: [&str; 11] = [
++        "camera", "mic", "vpn", "cpu", "mem", "disk", "net", "battery", "temp", "fan", "claude",
+     ];
+ 
+     #[must_use]
+@@ -98,6 +100,7 @@
+             "battery" => Self::Battery,
+             "temp" => Self::Temperature,
+             "fan" => Self::Fan,
++            "claude" => Self::Claude,
+             _ => return None,
+         })
+     }
+@@ -114,6 +117,7 @@
+                 | Self::Battery
+                 | Self::Temperature
+                 | Self::Fan
++                | Self::Claude
+         )
+     }
+ 
+@@ -136,6 +140,7 @@
+             },
+             (Self::Temperature, _) => Symbol::Thermometer,
+             (Self::Fan, _) => Symbol::Fan,
++            (Self::Claude, _) => Symbol::Spark,
+         }
+     }
+ }
+@@ -755,6 +760,9 @@
+             }
+             let radius = self.scaled_y(PLATE_RADIUS).max(1);
+             stock_art::draw_plate_corners(frame, bounds, radius, self.theme.background)?;
++            if icon == ExtraIcon::Claude {
++                continue;
++            }
+             let icon_bounds = if icon.is_meter() || icon == ExtraIcon::Vpn {
+                 Rectangle {
+                     width: LIVE_ICON_WIDTH.min(bounds.width),

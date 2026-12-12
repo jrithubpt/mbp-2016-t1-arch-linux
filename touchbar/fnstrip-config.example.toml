@@ -1,0 +1,41 @@
+# fnstrip config for this MacBookPro13,3 (written by Claude, 2026-12-11).
+# Rows: controls by default; hold Fn = F1-F12; double-tap Fn = this extras row (stays until Fn).
+# Full option list: fnstrip --print-default-config
+default_row = "controls"
+
+[[extras]]
+# Browser camera: tap before a video call, pick "T1 camera (browser)"; tap again after.
+icon = "camera"
+command = "$HOME/.local/bin/webcam toggle"
+status = "systemctl --user --quiet is-active t1-webcam.service"
+
+[[extras]]
+icon = "mic"
+command = "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"
+status = "! wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | grep -q MUTED"
+
+[[extras]]
+icon = "cpu"
+
+[[extras]]
+icon = "mem"
+
+[[extras]]
+icon = "disk"
+
+[[extras]]
+icon = "net"
+
+[[extras]]
+icon = "temp"
+
+[[extras]]
+icon = "fan"
+
+[[extras]]
+icon = "battery"
+
+# Claude Code: model, 5-hour session and weekly usage with reset times
+# (fed by ~/.local/bin/claude-touchbar-status, Claude Code's status line).
+[[extras]]
+icon = "claude"

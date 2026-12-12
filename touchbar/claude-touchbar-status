@@ -1,0 +1,66 @@
+#!/usr/bin/python3 -I
+# Claude Code status line -> Touch Bar (fnstrip's "claude" extras button).
+# Claude Code runs this on every status update (and every 60 s) with a JSON object on stdin.
+# It writes the model and the plan's usage limits to $XDG_RUNTIME_DIR/claude-touchbar
+# (private, in RAM, gone at logout), one key=value per line, and prints a short status line
+# for Claude Code itself. Configured in ~/.claude/settings.json ("statusLine").
+import json, os, sys, tempfile, time
+from datetime import datetime
+
+def epoch(v):
+    """resets_at may be Unix seconds or an ISO 8601 string."""
+    if v is None:
+        return None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        try:
+            return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            return None
+
+def when(reset):
+    """Local reset time as the bar shows it: 19:40 within a day, else the weekday."""
+    if not reset:
+        return ""
+    t = datetime.fromtimestamp(reset)
+    return t.strftime("%H:%M") if reset - time.time() < 86400 else t.strftime("%a")
+
+def window(rl, name):
+    w = (rl or {}).get(name) or {}
+    pct = w.get("used_percentage", w.get("utilization"))
+    try:
+        pct = round(float(pct))
+    except (TypeError, ValueError):
+        pct = None
+    return pct, epoch(w.get("resets_at"))
+
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    data = {}
+
+m = data.get("model") or {}
+model = " ".join(str(m.get("display_name") or m.get("id") or "Claude").split())
+rl = data.get("rate_limits")
+lines = [f"model={model}"]
+shown = [model]
+for key, name, label in (("session", "five_hour", "5h"), ("week", "seven_day", "7d")):
+    pct, reset = window(rl, name)
+    lines += [f"{key}_percent={'' if pct is None else pct}",
+              f"{key}_reset={reset or ''}",
+              f"{key}_reset_text={when(reset)}"]
+    if pct is not None:
+        shown.append(f"{label} {pct}%" + (f" (resets {when(reset)})" if reset else ""))
+lines.append(f"updated={int(time.time())}")
+
+run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+try:
+    fd, tmp = tempfile.mkstemp(dir=run, prefix=".claude-touchbar.")
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, os.path.join(run, "claude-touchbar"))
+except OSError:
+    pass
+
+print(" · ".join(shown))

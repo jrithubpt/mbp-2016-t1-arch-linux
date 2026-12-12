@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart the Touch Bar renderer (fnstrip) if it died
+After=t1-touchbar.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/t1-renderer-watchdog
