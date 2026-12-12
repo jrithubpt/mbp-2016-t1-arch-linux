@@ -5,6 +5,13 @@ Radeon Pro 450/455, Broadcom BCM43602 Wi-Fi, Cirrus CS8409 audio) into a laptop 
 working through kernel updates. Tested on EndeavourOS (dracut, systemd-boot) with kernels 7.3 and
 6.18 LTS, dual-booted with macOS.
 
+![The real Touch Bar: stats row with CPU, memory, disk, network, temperature, fans, battery and the Claude usage button](docs/photo-stats-row.jpg)
+
+![The real Touch Bar: controls row with brightness, keyboard light, media (spectrum while music plays) and volume](docs/photo-controls-row.jpg)
+
+*On the laptop: the stats row (double-tap Fn), ending with the Claude usage button, and the
+controls row, where the play button shows the music's spectrum.*
+
 ![The three Touch Bar rows: controls (default), F-keys (hold Fn), stats (double-tap Fn)](docs/touchbar-rows.png)
 
 *The Touch Bar rows (fnstrip preview): controls by default, F-keys while Fn is held, the stats row
