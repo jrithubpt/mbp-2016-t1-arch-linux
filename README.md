@@ -5,6 +5,11 @@ Radeon Pro 450/455, Broadcom BCM43602 Wi-Fi, Cirrus CS8409 audio) into a laptop 
 working through kernel updates. Tested on EndeavourOS (dracut, systemd-boot) with kernels 7.3 and
 6.18 LTS, dual-booted with macOS.
 
+![The three Touch Bar rows: controls (default), F-keys (hold Fn), stats (double-tap Fn)](docs/touchbar-rows.png)
+
+*The Touch Bar rows (fnstrip preview): controls by default, F-keys while Fn is held, the stats row
+on a double tap of Fn: camera, mic, CPU, memory, disk, network, temperature, fans, battery, Claude.*
+
 > **Use at your own risk.** These scripts change drivers, the boot image and firmware settings. Read
 > each one before running it. They are written for MacBookPro13,3 and check the model first. Most
 > have a `--revert`.
@@ -76,6 +81,11 @@ let you reboot if a driver is missing for a kernel.
 fnstrip has no custom-text button, so `touchbar/fnstrip-claude/` patches fnstrip 0.4.0 with an extras
 icon `claude`: the model name and two bars (5-hour session, week) with percentages and reset times,
 amber from 75 %, red from 95 %, grey when older than 15 min.
+
+![Claude button states: normal, weekly high, session full, Sonnet at 100 %, stale data, no data yet](docs/claude-button.png)
+
+*Top: normal, weekly use high (amber), session almost full (red). Bottom: another model at 100 %,
+numbers older than 15 min (grey), no data yet.*
 
 1. Copy `touchbar/claude-touchbar-status` to `~/.local/bin/` and add to `~/.claude/settings.json`:
    ```json
